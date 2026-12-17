@@ -61,7 +61,19 @@ class DaikinCloudCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._account = _account_cache(hass, entry.data[CONF_CLOUD_SUBJECT])
         # Anything fetched for the account within this window is reused instead of re-polled,
         # so several entries on one account cost one call per interval.
-        self._reuse_window = timedelta(minutes=interval_minutes).total_seconds() * 0.8
+        self._max_state_age = timedelta(minutes=interval_minutes).total_seconds()
+        self._reuse_window = self._max_state_age * 0.8
+        self._state_fetched_at = 0.0
+
+    def fresh_state(self, *, after: float = 0.0) -> dict[str, Any] | None:
+        """Return the latest successful shadow within one polling interval."""
+        if (
+            self.last_update_success
+            and self._state_fetched_at > after
+            and time.monotonic() - self._state_fetched_at <= self._max_state_age
+        ):
+            return self.data
+        return None
 
     async def _async_session(self) -> CloudSession:
         cache = self._account
@@ -96,4 +108,5 @@ class DaikinCloudCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         doc = shadows.get(self._thing)
         if doc is None:
             raise UpdateFailed(f"{self._thing} is not on this GO DAIKIN account")
+        self._state_fetched_at = self._account.fetched_at
         return doc

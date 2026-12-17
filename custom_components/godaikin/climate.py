@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from typing import Any
 
 from homeassistant.components.climate import ClimateEntity
@@ -16,7 +17,8 @@ from homeassistant.components.climate.const import (
     HVACMode,
 )
 from homeassistant.const import ATTR_TEMPERATURE, PRECISION_WHOLE, UnitOfTemperature
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from . import DaikinConfigEntry
@@ -25,6 +27,7 @@ from .const import CONF_THING_NAME, MAX_TEMP, MIN_TEMP
 from .coordinator import DaikinLocalCoordinator
 from .entity import DaikinLocalEntity
 from .protocol import (
+    F_FAN,
     F_MODE,
     F_ONOFF,
     F_ROOM_TEMP,
@@ -79,6 +82,10 @@ class DaikinLocalClimate(DaikinLocalEntity, ClimateEntity):
         super().__init__(coordinator, entry.data[CONF_THING_NAME], "climate")
         self._caps: UnitCapabilities = resolve(entry)
         self._cloud = entry.runtime_data.cloud
+        self._last_fan_command_at = 0.0
+        # Some adapters omit Set_FanExtend, so a local reading can match two adjacent speeds.
+        # Keep the last exactly known speed for as long as the primary fan code still agrees.
+        self._known_fan_mode: str | None = None
         # Only advertise what the unit supports (detected from the cloud shadow, or set in options).
         self._attr_hvac_modes = [HVACMode.OFF, *(HVAC_FROM_MODE[m] for m in self._caps.hvac_modes)]
         self._attr_preset_modes = [PRESET_NONE, *self._caps.presets]
@@ -117,8 +124,28 @@ class DaikinLocalClimate(DaikinLocalEntity, ClimateEntity):
 
     async def async_added_to_hass(self) -> None:
         await super().async_added_to_hass()
+        self._update_known_fan_mode()
         if self._cloud is not None:
-            self.async_on_remove(self._cloud.async_add_listener(self.async_write_ha_state))
+            self.async_on_remove(self._cloud.async_add_listener(self._handle_coordinator_update))
+
+    @callback
+    def _handle_coordinator_update(self) -> None:
+        self._update_known_fan_mode()
+        super()._handle_coordinator_update()
+
+    def _update_known_fan_mode(self) -> None:
+        """Adopt an exact reading; otherwise forget the speed once the primary fan code moves on."""
+        cloud_state = (
+            self._cloud.fresh_state(after=self._last_fan_command_at) if self._cloud is not None else None
+        )
+        table = self._fan_table
+        exact = fan_level_from_state(self.state_doc, table, cloud_state)
+        if exact is not None:
+            self._known_fan_mode = exact
+        elif (known := table.get(self._known_fan_mode or "")) is None or known[0] != to_int(
+            self.state_doc.get(F_FAN)
+        ):
+            self._known_fan_mode = None
 
     @property
     def current_temperature(self) -> float | None:
@@ -135,7 +162,7 @@ class DaikinLocalClimate(DaikinLocalEntity, ClimateEntity):
 
     @property
     def fan_mode(self) -> str | None:
-        return fan_level_from_state(self.state_doc, self._fan_table)
+        return self._known_fan_mode
 
     @property
     def swing_mode(self) -> str | None:
@@ -177,7 +204,14 @@ class DaikinLocalClimate(DaikinLocalEntity, ClimateEntity):
             await self.coordinator.async_set(payload)
 
     async def async_set_fan_mode(self, fan_mode: str) -> None:
-        await self.coordinator.async_set(fan_payload(fan_mode, self._fan_table))
+        # Set before sending: async_set refreshes, and that reading may already be ambiguous.
+        previous = self._known_fan_mode, self._last_fan_command_at
+        self._known_fan_mode, self._last_fan_command_at = fan_mode, time.monotonic()
+        try:
+            await self.coordinator.async_set(fan_payload(fan_mode, self._fan_table))
+        except HomeAssistantError:
+            self._known_fan_mode, self._last_fan_command_at = previous
+            raise
 
     async def async_set_swing_mode(self, swing_mode: str) -> None:
         if swing_mode == SWING_VERTICAL:

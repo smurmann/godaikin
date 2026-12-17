@@ -89,8 +89,10 @@ getStatus shows it. Observations worth knowing:
 * **No sensor values** (`Stat_IDRoomTemp`, outdoor temp, humidity, power) appear in the local
   document on this firmware. Those exist only in the cloud shadow. The HA sensors therefore
   stay unavailable; the climate entity has no current temperature.
-* `Set_FanExtend` is absent → these are 3-speed handsets (`Set_Fan` 2/4/8, 128 auto).
-  `protocol.is_five_speed()` keys off that.
+* `Set_FanExtend` is absent on these 3-speed handsets (`Set_Fan` 2/4/8, 128 auto). Its absence does
+  not prove a 3-speed unit: V1.2.4 adapters with 5-speed handsets omit it locally too, and only the
+  cloud shadow carries it. `protocol.is_five_speed()` therefore only detects 5-speed when the field is
+  present; otherwise the detected capabilities or the *Fan speed steps* option decide.
 * Numbers are sent and returned as JSON integers.
 
 ### 3.1 State vocabulary and value tables
@@ -184,7 +186,8 @@ not copy them into code.
 2. ~~Exact getStatus reply envelope.~~ Flat document, see §3.
 3. ~~Whether the unit acks setStatus.~~ Encrypted echo of the set fields.
 4. ~~`Set_Temp` number or string.~~ Integer works (set 21 → echoed 21).
-5. 5-speed fan pairing (`level2 = 2_1`, `level4 = 8_1`) remains untested: both test units are 3-speed.
+5. ~~5-speed fan pairing (`level2 = 2_1`, `level4 = 8_1`).~~ Confirmed from cloud readings on V1.2.4
+   adapters: L1 `2_0`, L2 `2_1`, L4 `8_1`, L5 `8_0`.
 6. Does the local document ever include `Stat_IDRoomTemp` (e.g. while running), or is room
    temperature cloud-only on `V1.2.3`? Check after the first real cooling session.
 7. Does the per-unit key survive app re-login / re-pairing? Keep the fetch script handy.

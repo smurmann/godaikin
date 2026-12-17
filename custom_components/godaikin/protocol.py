@@ -348,13 +348,22 @@ def fan_payload(level: str, table: dict[str, tuple[int, int | None]]) -> dict[st
     return out
 
 
-def fan_level_from_state(state: dict[str, Any], table: dict[str, tuple[int, int | None]]) -> str | None:
+def fan_level_from_state(
+    state: dict[str, Any],
+    table: dict[str, tuple[int, int | None]],
+    cloud_state: dict[str, Any] | None = None,
+) -> str | None:
     fan = to_int(state.get(F_FAN))
-    ext = to_int(state.get(F_FAN_EXT))
-    for name, (f, e) in table.items():
-        if fan == f and (e is None or ext is None or e == ext):
-            return name
-    return None
+    extension = to_int(state.get(F_FAN_EXT))
+    if extension is None and cloud_state and to_int(cloud_state.get(F_FAN)) == fan:
+        extension = to_int(cloud_state.get(F_FAN_EXT))
+
+    matches = [
+        name
+        for name, (code, extra) in table.items()
+        if fan == code and (extra is None or extension is None or extra == extension)
+    ]
+    return matches[0] if len(matches) == 1 else None
 
 
 def to_int(value: Any) -> int | None:

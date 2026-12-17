@@ -388,3 +388,62 @@ async def test_two_entries_share_one_cloud_poll(
     assert mock_cloud_api.async_refresh.await_count == 1  # one session for the account
     assert hass.states.get("binary_sensor.guest_ac_compressor").state == "on"
     assert hass.states.get("sensor.guest_ac_room_temperature").state == "30.0"
+
+
+async def test_five_speed_shadow_sync_and_local_control(
+    hass: HomeAssistant,
+    mock_unit: MagicMock,
+    mock_cloud_api: MagicMock,
+    status: dict[str, Any],
+    freezer: FrozenDateTimeFactory,
+) -> None:
+    status["Set_Fan"] = 8
+    status.pop("Set_FanExtend", None)
+    mock_cloud_api.async_get_shadows.return_value = {
+        THING: {**SHADOW, "Set_Fan": 8, "Set_FanExtend": 1},
+    }
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        title="Office AC",
+        data=CLOUD_DATA,
+        options={**CLOUD_OPTIONS, OPT_FAN_SPEEDS: "5"},
+        unique_id=THING,
+    )
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    entity_id = "climate.office_ac"
+    assert hass.states.get(entity_id).attributes["fan_mode"] == "medium_high"
+
+    mock_cloud_api.async_get_shadows.return_value[THING]["Set_FanExtend"] = 0
+    freezer.tick(timedelta(minutes=11))
+    async_fire_time_changed(hass)
+    await hass.async_block_till_done()
+    assert hass.states.get(entity_id).attributes["fan_mode"] == "high"
+
+    freezer.tick(timedelta(seconds=1))
+    await hass.services.async_call(
+        "climate", "set_fan_mode", {"entity_id": entity_id, "fan_mode": "medium_high"}, blocking=True
+    )
+    mock_unit.async_set_status.assert_awaited_with({"Set_Fan": 8, "Set_FanExtend": 1})
+    status.pop("Set_FanExtend")  # The adapter accepts the extension but omits it on readback.
+
+    mock_cloud_api.async_get_shadows.side_effect = CloudError("down")
+    freezer.tick(timedelta(minutes=11))
+    async_fire_time_changed(hass)
+    await hass.async_block_till_done()
+    state = hass.states.get(entity_id)
+    assert state.state == "cool"
+    assert state.attributes["fan_mode"] == "medium_high"  # remembered from the command
+
+    mock_cloud_api.async_get_shadows.side_effect = None  # Back online: the remote chose speed 5.
+    freezer.tick(timedelta(minutes=11))
+    async_fire_time_changed(hass)
+    await hass.async_block_till_done()
+    assert hass.states.get(entity_id).attributes["fan_mode"] == "high"
+
+    mock_cloud_api.async_get_shadows.side_effect = CloudError("down")
+    freezer.tick(timedelta(minutes=11))
+    async_fire_time_changed(hass)
+    await hass.async_block_till_done()
+    assert hass.states.get(entity_id).attributes["fan_mode"] == "high"  # not the older command

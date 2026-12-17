@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+from datetime import timedelta
 from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
+from freezegun.api import FrozenDateTimeFactory
 from homeassistant.components.climate import (
     ATTR_FAN_MODE,
     ATTR_HVAC_MODE,
@@ -28,7 +30,8 @@ from homeassistant.const import (
     STATE_ON,
 )
 from homeassistant.core import HomeAssistant
-from pytest_homeassistant_custom_component.common import MockConfigEntry
+from homeassistant.exceptions import HomeAssistantError
+from pytest_homeassistant_custom_component.common import MockConfigEntry, async_fire_time_changed
 
 from custom_components.godaikin.const import CONF_FIVE_SPEED, DOMAIN
 
@@ -155,6 +158,58 @@ async def test_forced_five_speed_on_three_speed_unit(
     assert await hass.config_entries.async_setup(entry.entry_id)
     await hass.async_block_till_done()
     assert len(hass.states.get(CLIMATE).attributes["fan_modes"]) == 6
+
+
+@pytest.mark.parametrize("fan_mode", ["low", "medium_low", "medium_high", "high"])
+async def test_selected_speed_survives_ambiguous_readback(
+    hass: HomeAssistant,
+    mock_unit: MagicMock,
+    status: dict[str, Any],
+    freezer: FrozenDateTimeFactory,
+    fan_mode: str,
+) -> None:
+    """The adapter accepts Set_FanExtend but never reports it, and there is no cloud."""
+
+    async def _apply(state: dict[str, Any]) -> dict[str, Any]:
+        status.update({k: v for k, v in state.items() if k != "Set_FanExtend"})
+        return dict(state)
+
+    async def _poll() -> str | None:
+        freezer.tick(timedelta(seconds=31))
+        async_fire_time_changed(hass)
+        await hass.async_block_till_done()
+        mode: str | None = hass.states.get(CLIMATE).attributes["fan_mode"]
+        return mode
+
+    mock_unit.async_set_status.side_effect = _apply
+    entry = MockConfigEntry(
+        domain=DOMAIN, title="Office AC", data={**ENTRY_DATA, CONF_FIVE_SPEED: True}, unique_id=THING
+    )
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+
+    await _call(
+        hass, CLIMATE_DOMAIN, SERVICE_SET_FAN_MODE, **{ATTR_ENTITY_ID: CLIMATE, ATTR_FAN_MODE: fan_mode}
+    )
+    assert hass.states.get(CLIMATE).attributes["fan_mode"] == fan_mode
+    assert await _poll() == fan_mode
+
+    # A failed command must not replace the remembered speed.
+    other = {"low": "medium_low", "medium_low": "low", "medium_high": "high", "high": "medium_high"}[fan_mode]
+    mock_unit.async_set_status.side_effect = OSError("down")
+    with pytest.raises(HomeAssistantError):
+        await _call(
+            hass, CLIMATE_DOMAIN, SERVICE_SET_FAN_MODE, **{ATTR_ENTITY_ID: CLIMATE, ATTR_FAN_MODE: other}
+        )
+    assert await _poll() == fan_mode
+
+    # The remote moves to another band and back: the exact speed is no longer known.
+    band = status["Set_Fan"]
+    status["Set_Fan"] = 4
+    assert await _poll() == "medium"
+    status["Set_Fan"] = 10 - band
+    assert await _poll() is None
 
 
 async def test_louver_select(hass: HomeAssistant, setup_entry: MockConfigEntry, mock_unit: MagicMock) -> None:
